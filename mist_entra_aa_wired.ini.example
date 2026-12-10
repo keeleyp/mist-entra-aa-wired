@@ -1,0 +1,113 @@
+; Mist AA Wired - SRX + EX templates that match the Entra Access Assurance demo
+; Copy to mist_entra_aa_wired.ini (gitignored) and edit. Sections follow the build order.
+; Blank values fall back to the defaults shown in the comments.
+
+; ------------------------------------------------------------------ 1. Connect
+[mist]
+; Either a label from a credential store (cloud + token per [Label] section) ...
+credentials = ~/ClaudeProjects/_Credentials/api_keys.ini
+label = Contoso_NAC_Demo
+; ... or the cloud + token directly (cloud + token win if both are set).
+cloud =
+token =
+; Blank = the only org the token can write to.
+org_id =
+
+[entra_link]
+; The sibling Entra Access Assurance builder's ini. Read only: used to check both
+; scripts point at the same org and that its SSID VLANs match the networks below.
+; Blank or missing file = skip the check.
+ini = ../mist-entra-access-assurance/mist_entra_access_assurance.ini
+
+[site]
+; Site to apply both templates to (step 7). The first name that exists is used, so the
+; demo site is found whether or not the Entra builder has renamed it yet.
+names = AA Demo, Primary Site
+
+; ------------------------------------------------------------------ 2. Networks
+[networks]
+; name, subnet[, vlan]. The SRX is the .1 gateway and DHCP server on every network.
+; The management network has no VLAN: it is untagged (native) on every trunk, and is
+; the switches' "default" VLAN.
+manage = Manage_Net, 192.168.0.0/24
+corp = Corp, 192.168.10.0/24, 10
+byod = BYoD, 192.168.20.0/24, 20
+iot = IOT, 192.168.30.0/24, 30
+quarantine = Quarantine, 192.168.40.0/24, 40
+; DHCP pool as host numbers inside each /24 (default 10-200).
+dhcp_start = 10
+dhcp_end = 200
+lease_time = 86400
+; DNS handed out by DHCP and used by the SRX (default 8.8.8.8, 1.1.1.1).
+dns_servers = 8.8.8.8, 1.1.1.1
+
+; ------------------------------------------------- 3-4. SRX gateway template
+[gateway]
+; Standalone (not a hub or spoke) gateway template. No spaces: the Mist UI refuses them.
+template = Wired-SRX-Standalone
+wan_port = ge-0/0/0
+; dhcp, or a static ip/prefix (then set wan_gateway)
+wan_ip = dhcp
+wan_gateway =
+; LAG to the EX4000 Virtual Chassis: Manage_Net untagged, the other networks tagged.
+lan_ports = ge-0/0/3-4
+ae_idx = 10
+; Prefix for the applications the policy uses (<prefix>-LAN-Subnets, ...). No spaces.
+app_prefix = Wired
+
+; ---------------------------------------------------- 5. EX switch template
+[switch]
+; No spaces (Mist UI).
+template = Wired-EX-Campus
+; Device roles the template's switch rules match. Give each switch its role
+; (switch > Role) once it is in the org.
+core_role = wired-core
+edge_role = wired-edge
+; EX4000 Virtual Chassis (member 0 + member 1). xe-0/1/0-1 are the VC ports.
+core_uplink = ge-0/0/11,ge-1/0/11
+core_uplink_ae = 10
+; Downlinks to the two EX4100s, each a LAG across both VC members: ports|ae_idx; ...
+core_downlinks = xe-0/1/2,xe-1/1/2|1; xe-0/1/3,xe-1/1/3|2
+core_ap_ports = mge-0/0/0-3,mge-1/0/0-3
+core_nac_ports = ge-0/0/4-10,ge-1/0/4-10
+; EX4100-F-12P edge switches (standalone)
+edge_uplink = xe-0/1/0-1
+edge_uplink_ae = 1
+edge_ap_ports = ge-0/0/0-3
+edge_nac_ports = ge-0/0/4-11
+; 802.1X re-auth interval in seconds on NAC ports.
+reauth_interval = 3600
+
+; ----------------------------------------- 6. Wired Access Assurance policy
+[nac]
+; Prefix for the wired NAC labels and rules (kept apart from the Entra builder's).
+prefix = Wired
+; MAC addresses (comma separated, any format) that MAB puts on IOT. Blank = no IOT rule.
+iot_macs =
+; Order of the first wired rule; the others follow. The Entra builder uses 1 and 2.
+first_order = 10
+; Auth policy group the wired rules sit in (the Entra builder uses "Wireless Policies").
+group = Wired Policies
+; Marvis Minis test the RADIUS service as this user (device-auth). Without a rule the tests hit
+; the implicit deny and show as failed. Blank = no Marvis rule.
+marvis_user = minis-radius-user
+; Label + rule name, its own policy group, and allow or block (block still answers the test).
+marvis_tag = Marvis User
+marvis_rule = Marvis User
+marvis_group = Marvis Catch
+marvis_action = block
+
+; ------------------------------------------------------------------ output
+[output]
+; Each run writes its audit log + report to runs/<timestamp>_<mode>/
+runs_dir = runs
+report = Mist_AA_Wired_Report.docx
+audit_log = Mist_AA_Wired_Audit.log
+
+; ------------------------------------------------------------------ network
+[network]
+; Optional - only needed behind Zscaler / a proxy.
+; ca_bundle = /path/to/zscaler-root.pem
+; verify_ssl = true
+; http_proxy = http://proxy:8080
+; https_proxy = http://proxy:8080

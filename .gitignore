@@ -1,0 +1,9 @@
+*.ini
+!mist_entra_aa_wired.ini.example
+*.state.json
+*.state.restored-*.json
+*.docx
+*.log
+runs/
+__pycache__/
+.DS_Store
