@@ -3,17 +3,20 @@
 
 Companion to mist-entra-access-assurance (the wireless / Entra half). This script builds
 the wired half on the same Mist org, step by step with an explanation for each stage:
-  * five org networks: Manage_Net (untagged), Corp, BYoD, IOT, Quarantine
-  * the applications the SRX policy needs (LAN subnets, private ranges, DNS)
+  * six org networks: Manage_Net (untagged), Corp, BYoD, IOT, Quarantine, AP_Mgmt
+  * the applications the SRX policy needs (LAN subnets, private ranges, DNS, Mist cloud, AP DNS/NTP)
   * a standalone SRX gateway template: WAN on ge-0/0/0, a LAG (ae10) to the EX4000
     Virtual Chassis carrying every network, a .1 gateway + DHCP scope per network,
     and a zone policy (Corp reaches everything; BYoD/IOT/Manage_Net internet only;
-    Quarantine DNS only)
-  * an EX switch template: the VLANs, uplink/AP/NAC port profiles, and role-based rules
-    for the EX4000 VC core and the EX4100 edge switches, with Mist NAC on wired ports
-  * wired Access Assurance labels + rules: EAP-TLS -> Corp, known IOT MACs -> IOT,
-    everything else -> Quarantine
-  * optionally assigns both templates to the demo site
+    Quarantine DNS only; AP_Mgmt the Mist cloud, DNS and NTP only)
+  * an EX switch template: the VLANs, uplink/NAC port profiles, and role-based rules
+    for the EX4000 VC core and the EX4100 edge switches; every non-uplink port runs
+    802.1X + MAB on Mist Access Assurance
+  * wired Access Assurance labels + rules: Mist AP certificate -> AP trunk (Egress-VLAN-Name),
+    Mist AP MAC (MAB) -> AP_Mgmt, EAP-TLS -> Corp, known IOT MACs -> IOT,
+    everything else -> Quarantine; Marvis Minis test user -> block
+  * an AP device profile that turns on the 802.1X supplicant on the AP uplink
+  * optionally assigns both templates to the demo site, and the AP profile to its APs
   * a Word report of everything done
 
 Before the first change it saves a snapshot (<ini>.state.json). --teardown deletes only
@@ -40,10 +43,12 @@ import requests
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_INI = os.path.join(HERE, "mist_entra_aa_wired.ini")
 DRY = "(dry-run)"
-NET_KEYS = ("manage", "corp", "byod", "iot", "quarantine")
+NET_KEYS = ("manage", "corp", "byod", "iot", "quarantine", "ap_mgmt")
+NET_DEFAULTS = {"ap_mgmt": "AP_Mgmt, 192.168.50.0/24, 50"}  # added after v1.0.0: older inis lack it
+OLD_KEYS = {"ap_mgmt": "ap_quarantine", "ap_mgmt_lease": "ap_quarantine_lease"}  # names used during development
 MAX_NAME = 32  # Mist UI limit
 # The Mist UI will not save these with spaces (the API accepts them, the UI then refuses edits).
-NO_SPACES = ("gw_template", "sw_template", "app_lan", "app_private", "app_dns")
+NO_SPACES = ("gw_template", "sw_template", "app_lan", "app_private", "app_dns", "app_mist", "app_ap_dns", "app_ap_ntp")
 
 
 class BuildError(Exception):
@@ -236,7 +241,7 @@ def plan(cfg):
     start, end = int(setting(nw, "dhcp_start", "10")), int(setting(nw, "dhcp_end", "200"))
     nets = {}
     for key in NET_KEYS:
-        parts = csv_list(nw.get(key, ""))
+        parts = csv_list(nw.get(key, "") or nw.get(OLD_KEYS.get(key, ""), "") or NET_DEFAULTS.get(key, ""))
         if len(parts) < 2:
             raise BuildError(f"[networks] {key} needs 'name, subnet[, vlan]'")
         name, subnet = parts[0], ipaddress.ip_network(parts[1], strict=True)
@@ -266,18 +271,29 @@ def plan(cfg):
         "app_lan": f"{app}-LAN-Subnets",
         "app_private": f"{app}-Private-Ranges",
         "app_dns": f"{app}-DNS",
+        "app_mist": f"{app}-Mist-Cloud",
+        "app_ap_dns": f"{app}-AP-DNS",
+        "app_ap_ntp": f"{app}-AP-NTP",
+        # What a Mist AP needs before it is trusted (mist.com/documentation/ports-enable-firewall)
+        "ap_cloud_hosts": csv_list(g.get("ap_cloud_hosts", "")),
+        "ap_dns": csv_list(setting(g, "ap_dns_servers", "8.8.8.8, 8.8.4.4")),
+        # NTP: "any" = UDP 123 to anywhere; otherwise IPs/CIDRs or hostnames; blank = none.
+        "ap_ntp": csv_list(g.get("ap_ntp_servers", "any") if g is not None else "any"),
+        "ap_lease": int(setting(nw, "ap_mgmt_lease", nw.get("ap_quarantine_lease", "3600"))),
         "sw_template": setting(s, "template", "Wired-EX-Campus"),
         "core_role": setting(s, "core_role", "wired-core"),
         "edge_role": setting(s, "edge_role", "wired-edge"),
         "core_uplink": setting(s, "core_uplink", "ge-0/0/11,ge-1/0/11"),
         "core_uplink_ae": int(setting(s, "core_uplink_ae", "10")),
         "core_downlinks": [],
-        "core_ap": setting(s, "core_ap_ports", "mge-0/0/0-3,mge-1/0/0-3"),
-        "core_nac": setting(s, "core_nac_ports", "ge-0/0/4-10,ge-1/0/4-10"),
+        # Every non-uplink port is a NAC port by default: Mist APs get their trunk from the AP rule.
+        # *_ap_ports keeps fixed AP trunk ports if you want some.
+        "core_ap": (s.get("core_ap_ports", "") or "").strip(),
+        "core_nac": setting(s, "core_nac_ports", "mge-0/0/0-3,mge-1/0/0-3,ge-0/0/4-10,ge-1/0/4-10"),
         "edge_uplink": setting(s, "edge_uplink", "xe-0/1/0-1"),
         "edge_uplink_ae": int(setting(s, "edge_uplink_ae", "1")),
-        "edge_ap": setting(s, "edge_ap_ports", "ge-0/0/0-3"),
-        "edge_nac": setting(s, "edge_nac_ports", "ge-0/0/4-11"),
+        "edge_ap": (s.get("edge_ap_ports", "") or "").strip(),
+        "edge_nac": setting(s, "edge_nac_ports", "ge-0/0/0-11"),
         "reauth": setting(s, "reauth_interval", "3600"),
         "tag_corp": f"{nac} VLAN: {nets['corp']['name']}",
         "tag_iot": f"{nac} VLAN: {nets['iot']['name']}",
@@ -289,6 +305,18 @@ def plan(cfg):
         "iot_macs": [re.sub(r"[^0-9a-f]", "", m.lower()) for m in csv_list(n.get("iot_macs", ""))],
         "first_order": int(setting(n, "first_order", "10")),
         "rule_group": setting(n, "group", "Wired Policies"),
+        "ap_profile": setting(cfg["ap"] if cfg.has_section("ap") else {}, "device_profile", "AP-802.1x-Profile"),
+        "ap_trunk": setting(n, "ap_trunk", "true").lower() in ("1", "true", "yes", "on"),
+        # Untagged network on the AP trunk. ap_mgmt = the same VLAN MAB gave the AP, so its
+        # address never changes (Mist APs don't re-DHCP when 802.1X moves their VLAN).
+        "ap_native": {"ap_quarantine": "ap_mgmt"}.get(setting(n, "ap_native", "ap_mgmt"), setting(n, "ap_native", "ap_mgmt")),
+        "tag_ap_cert": f"{nac} Mist AP cert",
+        "tag_ap_port": f"{nac} AP trunk VLANs",
+        "rule_ap": f"{nac} Mist AP to AP trunk",
+        "tag_ap_mac": f"{nac} Mist AP MACs",
+        "tag_ap_mgmt": f"{nac} VLAN: {nets['ap_mgmt']['name']}",
+        "rule_ap_mab": f"{nac} AP MAB to {nets['ap_mgmt']['name']}",
+        "ap_mac_prefixes": [m.strip().lower() for m in csv_list(n.get("ap_mac_prefixes", "003e73*, 5c5b35*, d420b0*, ac2316*"))],
         "marvis_user": n.get("marvis_user", "").strip(),
         "marvis_tag": setting(n, "marvis_tag", "Marvis User"),
         "marvis_rule": setting(n, "marvis_rule", "Marvis User"),
@@ -301,13 +329,18 @@ def plan(cfg):
         if not (ports.strip() and idx.strip().isdigit()):
             raise BuildError(f"[switch] core_downlinks: '{chunk.strip()}' should be ports|ae_idx")
         p["core_downlinks"].append((ports.strip(), int(idx)))
+    if p["ap_native"] not in ("manage", "ap_mgmt"):
+        raise BuildError("[nac] ap_native must be manage or ap_mgmt")
+    if p["ap_lease"] < 3600:  # Mist silently leaves a shorter lease out of the SRX config
+        raise BuildError("[networks] ap_mgmt_lease must be at least 3600 (the Mist minimum)")
     if p["marvis_action"] not in ("allow", "block"):
         raise BuildError("[nac] marvis_action must be allow or block")
     bad = [m for m in p["iot_macs"] if len(m) != 12]
     if bad:
         raise BuildError(f"[nac] iot_macs: not MAC addresses: {', '.join(bad)}")
-    for key in ("gw_template", "sw_template", "app_lan", "app_private", "app_dns", "tag_corp", "tag_iot",
+    for key in ("gw_template", "sw_template", "app_lan", "app_private", "app_dns", "app_mist", "app_ap_dns", "app_ap_ntp", "tag_corp", "tag_iot",
                 "tag_quar", "tag_iot_macs", "rule_corp", "rule_iot", "rule_quar", "rule_group",
+                "tag_ap_cert", "tag_ap_port", "rule_ap", "tag_ap_mac", "tag_ap_mgmt", "rule_ap_mab",
                 "marvis_tag", "marvis_rule", "marvis_group"):
         if key in NO_SPACES and not re.fullmatch(r"[A-Za-z0-9_.-]+", p[key]):
             raise BuildError(f"Mist name '{p[key]}' may only use letters, digits, '-', '_' and '.' "
@@ -398,7 +431,8 @@ class Mist:
 
 
 KIND = {"networks": "network", "services": "application", "gatewaytemplates": "SRX gateway template",
-        "networktemplates": "EX switch template", "nactags": "NAC label", "nacrules": "auth policy rule"}
+        "networktemplates": "EX switch template", "nactags": "NAC label", "nacrules": "auth policy rule",
+        "deviceprofiles": "AP device profile"}
 
 
 def differs(want, have):
@@ -512,17 +546,46 @@ def step_networks(mist, p, dry):
                f"{n['subnet']}, " + (f"VLAN {n['vlan']}" if n["vlan"] else "untagged"), same)
 
 
+def ap_cloud_hosts(mist, p):
+    """[gateway] ap_cloud_hosts, or the AP hosts Mist lists for this cloud: the shared terminator and
+    redirect, plus the regional terminator and portal (api.gc3.mist.com -> *.gc3.mist.com)."""
+    if p["ap_cloud_hosts"]:
+        return p["ap_cloud_hosts"]
+    m = re.fullmatch(r"api\.([a-z0-9]+)\.mist\.com", mist.cloud)
+    if not m:
+        raise BuildError(f"can't work out the Mist AP hosts for {mist.cloud} - set [gateway] ap_cloud_hosts "
+                         "(see mist.com/documentation/ports-enable-firewall)")
+    r = m.group(1)
+    return ["ep-terminator.mistsys.net", f"ep-terminator.{r}.mist.com", f"portal.{r}.mist.com", "redirect.mist.com"]
+
+
+def ntp_dest(items):
+    """Mist application destination for the AP NTP servers: 'any', addresses, or hostnames."""
+    if [i.lower() for i in items] == ["any"]:
+        return {"addresses": ["0.0.0.0/0"]}
+    addr = [i if "/" in i else f"{i}/32" for i in items if re.fullmatch(r"[\d./]+", i)]
+    return {"addresses": addr} if len(addr) == len(items) else {"hostnames": items}
+
+
 def step_apps(mist, p, dry):
     lans = [p["nets"][k]["subnet"] for k in NET_KEYS]
     apps = [
         (p["app_lan"], {"addresses": lans, "specs": [{"protocol": "any"}]},
-         "the five demo subnets - Corp's route to the other networks"),
+         "the demo subnets - Corp's route to the other networks"),
         (p["app_private"], {"addresses": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
                             "specs": [{"protocol": "any"}]}, "RFC 1918 - blocked for internet-only networks"),
         (p["app_dns"], {"addresses": ["0.0.0.0/0"],
                         "specs": [{"protocol": "udp", "port_range": "53"}, {"protocol": "tcp", "port_range": "53"}]},
          "DNS only - all that Quarantine may reach"),
+        (p["app_mist"], {"hostnames": ap_cloud_hosts(mist, p), "specs": [{"protocol": "tcp", "port_range": "443"}]},
+         "the Mist cloud hosts an AP needs (TCP 443)"),
+        (p["app_ap_dns"], {"addresses": [f"{a}/32" for a in p["ap_dns"]],
+                           "specs": [{"protocol": "udp", "port_range": "53"}, {"protocol": "tcp", "port_range": "53"}]},
+         "DNS to " + ", ".join(p["ap_dns"]) + " only"),
     ]
+    if p["ap_ntp"]:
+        apps.append((p["app_ap_ntp"], {**ntp_dest(p["ap_ntp"]), "specs": [{"protocol": "udp", "port_range": "123"}]},
+                     "NTP (UDP 123) to " + ", ".join(p["ap_ntp"])))
     for name, extra, why in apps:
         ensure(mist, "services", name, {"name": name, "type": "custom", **extra}, dry, why)
 
@@ -535,7 +598,7 @@ def gateway_body(p):
     if p["wan_ip"].lower() != "dhcp":
         ip, _, pfx = p["wan_ip"].partition("/")
         wan_ip = {"type": "static", "ip": ip, "netmask": f"/{pfx or '24'}", "gateway": p["wan_gateway"]}
-    m, c, b, i, q = (n[k]["name"] for k in NET_KEYS)
+    m, c, b, i, q, a = (n[k]["name"] for k in NET_KEYS)
     return {
         "name": p["gw_template"],
         "type": "standalone",
@@ -544,7 +607,10 @@ def gateway_body(p):
                        for k in NET_KEYS},
         "dhcpd_config": {"enabled": True, **{
             n[k]["name"]: {"type": "local", "ip_start": n[k]["start"], "ip_end": n[k]["end"],
-                           "gateway": n[k]["gw"], "dns_servers": p["dns"], "lease_time": p["lease"]}
+                           "gateway": n[k]["gw"],
+                           "dns_servers": p["ap_dns"] if k == "ap_mgmt" else p["dns"],
+                           # short lease on AP_Mgmt bounds the outage if ap_native = manage
+                           "lease_time": p["ap_lease"] if k == "ap_mgmt" else p["lease"]}
             for k in NET_KEYS}},
         "port_config": {
             p["wan_port"]: {"name": "wan", "usage": "wan", "wan_type": "broadband", "ip_config": wan_ip,
@@ -570,6 +636,9 @@ def gateway_body(p):
              "action": "allow", "path_preference": "wan"},
             {"name": f"{q}-DNS", "tenants": [q], "services": [p["app_dns"]],
              "action": "allow", "path_preference": "wan"},
+            # An AP that has only passed MAB: the Mist cloud and its DNS servers, nothing else.
+            {"name": f"{a}-Mist", "tenants": [a], "services": [p["app_mist"], p["app_ap_dns"]] + ([p["app_ap_ntp"]] if p["ap_ntp"] else []),
+             "action": "allow", "path_preference": "wan"},
         ],
     }
 
@@ -582,7 +651,7 @@ def step_gateway(mist, p, dry):
 def switch_body(p):
     n = p["nets"]
     tagged = [n[k]["name"] for k in NET_KEYS if k != "manage"]
-    nac_vlans = [n[k]["name"] for k in ("corp", "iot", "quarantine", "byod")]
+    nac_vlans = [n[k]["name"] for k in ("corp", "iot", "quarantine", "byod", "ap_mgmt")]
 
     def lag(usage, idx):
         return {"usage": usage, "aggregated": True, "ae_idx": idx, "ae_disable_lacp": False,
@@ -594,10 +663,13 @@ def switch_body(p):
     core = {p["core_uplink"]: {**lag("wired-uplink", p["core_uplink_ae"]), "description": "to SRX"}}
     for ports, idx in p["core_downlinks"]:
         core[ports] = {**lag("wired-uplink", idx), "description": "to EX4100 edge"}
-    core[p["core_ap"]] = port("wired-ap")
+    if p["core_ap"]:
+        core[p["core_ap"]] = port("wired-ap")
     core[p["core_nac"]] = port("wired-nac")
-    edge = {p["edge_uplink"]: {**lag("wired-uplink", p["edge_uplink_ae"]), "description": "to EX4000 core"},
-            p["edge_ap"]: port("wired-ap"), p["edge_nac"]: port("wired-nac")}
+    edge = {p["edge_uplink"]: {**lag("wired-uplink", p["edge_uplink_ae"]), "description": "to EX4000 core"}}
+    if p["edge_ap"]:
+        edge[p["edge_ap"]] = port("wired-ap")
+    edge[p["edge_nac"]] = port("wired-nac")
     mgmt = {"type": "dhcp", "network": "default"}
     # Keep the out-of-band port (me0) on DHCP. Without this Mist removes me0's config, and a
     # switch managed out of band (e.g. on a lab network) drops off the cloud.
@@ -614,7 +686,9 @@ def switch_body(p):
                          "all_networks": False, "stp_edge": True, "poe_disabled": False,
                          "description": f"AP: {n['manage']['name']} untagged, SSID VLANs tagged"},
             "wired-nac": {"mode": "access", "port_network": n["corp"]["name"], "port_auth": "dot1x",
-                          "enable_mac_auth": True, "allow_multiple_supplicants": True,
+                          "enable_mac_auth": True,
+                          # Junos only takes RADIUS Egress-VLANs (the AP trunk) on a single-supplicant port
+                          "allow_multiple_supplicants": not p["ap_trunk"],
                           "dynamic_vlan_networks": nac_vlans,
                           "guest_network": n["quarantine"]["name"],
                           "server_reject_network": n["quarantine"]["name"],
@@ -623,6 +697,7 @@ def switch_body(p):
                           "description": "802.1X + MAB on Mist Access Assurance"},
         },
         "mist_nac": {"enabled": True},
+        "additional_config_cmds": [],  # this template carries no extra CLI (clears any left by older builds)
         "switch_matching": {"enable": True, "rules": [
             {"name": "EX4000-VC-Core", "match_role": p["core_role"], "port_config": core, "ip_config": mgmt, "oob_ip_config": oob},
             {"name": "EX4100-Edge", "match_role": p["edge_role"], "port_config": edge, "ip_config": mgmt, "oob_ip_config": oob},
@@ -642,7 +717,8 @@ def step_nac(mist, p, dry):
         vlan = str(n[net]["vlan"])
         tags[key] = ensure(mist, "nactags", p[key], {"name": p[key], "type": "vlan", "vlan": vlan}, dry,
                            f"returns VLAN {vlan} ({n[net]['name']})")
-    order, grp = p["first_order"], p["rule_group"]
+    order, grp = p["first_order"] + (2 if p["ap_trunk"] else 0), p["rule_group"]  # AP rules go first
+    step_ap_rule(mist, p, dry)
     ensure(mist, "nacrules", p["rule_corp"],
            {"name": p["rule_corp"], "action": "allow", "enabled": True, "order": order, "groupName": grp,
             "matching": {"auth_type": "eap-tls", "port_types": ["wired"]}, "apply_tags": [tags["tag_corp"]["id"]]},
@@ -665,6 +741,71 @@ def step_nac(mist, p, dry):
     step_marvis(mist, p, dry)
 
 
+def ap_issuer(mist):
+    """Mist APs authenticate with a device certificate from the org's own device CA."""
+    return f"/C=US/O=Mist/OU=OrgCA/CN={mist.org_id}"
+
+
+def step_ap_rule(mist, p, dry):
+    """Mist APs on a NAC port: EAP-TLS with the org's AP device certificate -> RADIUS Egress-VLAN-Name
+    for every network ([nac] ap_native untagged, the SSID networks tagged), so the port carries the
+    AP trunk for this session. Junos needs the port in single-supplicant mode for that (see wired-nac).
+    Must sit above the wired EAP-TLS rule, which would otherwise put the AP on Corp."""
+    if not p["ap_trunk"]:
+        log("skipped", "auth policy rule", p["rule_ap"], "[nac] ap_trunk = false")
+        return
+    cert = ensure(mist, "nactags", p["tag_ap_cert"],
+                  {"name": p["tag_ap_cert"], "type": "match", "match": "cert_issuer", "values": [ap_issuer(mist)]},
+                  dry, "certificate issued by the org's Mist device CA (OrgCA)")
+    n = p["nets"]
+    trunk = [k for k in NET_KEYS if k not in ("manage", "ap_mgmt")]
+    native = p["ap_native"]
+    vlans = ["2" + ("default" if native == "manage" else n[native]["name"])] + ["1" + n[k]["name"] for k in trunk]
+    port = ensure(mist, "nactags", p["tag_ap_port"],
+                  {"name": p["tag_ap_port"], "type": "egress_vlan_names", "egress_vlan_names": vlans},
+                  dry, f"Egress-VLAN-Name: {n[native]['name']} untagged, "
+                       + ", ".join(n[k]["name"] for k in trunk) + " tagged")
+    rule_above(mist, p, p["rule_ap"], p["rule_corp"], p["first_order"], dry,
+               {"name": p["rule_ap"], "action": "allow", "enabled": True, "groupName": p["rule_group"],
+                "matching": {"auth_type": "eap-tls", "port_types": ["wired"], "nactags": [cert["id"]]},
+                "apply_tags": [port["id"]]},
+               "Mist AP certificate -> port becomes the AP trunk")
+    # Before the AP sends 802.1X, MAB answers first. Without this the AP's first DHCP lease is in
+    # Quarantine (DNS only) and it never reaches the cloud. So a MAC from a Mist prefix gets
+    # AP_Mgmt: the Mist cloud, DNS and NTP only, so a spoofed AP MAC gains nothing useful.
+    if not p["ap_mac_prefixes"]:
+        log("skipped", "auth policy rule", p["rule_ap_mab"], "no [nac] ap_mac_prefixes")
+        return
+    macs = ensure(mist, "nactags", p["tag_ap_mac"],
+                  {"name": p["tag_ap_mac"], "type": "match", "match": "client_mac", "values": p["ap_mac_prefixes"]},
+                  dry, "Mist AP MAC prefixes: " + ", ".join(p["ap_mac_prefixes"]))
+    aq = n["ap_mgmt"]
+    mgmt = ensure(mist, "nactags", p["tag_ap_mgmt"],
+                  {"name": p["tag_ap_mgmt"], "type": "vlan", "vlan": str(aq["vlan"])},
+                  dry, f"returns VLAN {aq['vlan']} ({aq['name']})")
+    rule_above(mist, p, p["rule_ap_mab"], p["rule_corp"], p["first_order"] + 1, dry,
+               {"name": p["rule_ap_mab"], "action": "allow", "enabled": True, "groupName": p["rule_group"],
+                "matching": {"auth_type": "mab", "port_types": ["wired"], "nactags": [macs["id"]]},
+                "apply_tags": [mgmt["id"]]},
+               f"Mist AP MAC before 802.1X -> {aq['name']} (Mist cloud + DNS only)")
+
+
+def rule_above(mist, p, name, anchor, order, dry, body, explain):
+    """Create rule `name` just above rule `anchor` (moving this script's rules below it down one),
+    or at `order` in a fresh build. An existing rule keeps its place."""
+    have = mist.find("nacrules", anchor)
+    if have and not mist.find("nacrules", name):
+        order = have.get("order", order)
+        for r in sorted(mist.list("nacrules"), key=lambda r: -(r.get("order") or 0)):
+            if (r.get("order") or 0) >= order and STATE.owns("nacrules", r["id"]):
+                if dry:
+                    log("would update", "auth policy rule", r["name"], f"order {r['order']} -> {r['order'] + 1}")
+                else:
+                    mist.update("nacrules", r["id"], {"order": r["order"] + 1})
+                    log("updated", "auth policy rule", r["name"], f"order {r['order']} -> {r['order'] + 1}")
+    return ensure(mist, "nacrules", name, {**body, "order": order}, dry, explain)
+
+
 def step_marvis(mist, p, dry):
     """Marvis Minis test the RADIUS service as a fixed user (device-auth on a 'vty' port). With no
     rule they hit the implicit deny and show as failed authentications; this rule catches them in
@@ -677,9 +818,39 @@ def step_marvis(mist, p, dry):
                  dry, f"user name {p['marvis_user']}")
     ensure(mist, "nacrules", p["marvis_rule"],
            {"name": p["marvis_rule"], "action": p["marvis_action"], "enabled": True, "dry_run": False,
-            "order": p["first_order"] + 3, "groupName": p["marvis_group"],
+            "order": p["first_order"] + 5, "groupName": p["marvis_group"],
             "matching": {"nactags": [tag["id"]]}, "apply_tags": []},
            dry, f"Marvis Minis test user -> {p['marvis_action']}, group '{p['marvis_group']}'")
+
+
+def step_ap_profile(mist, p, dry):
+    """AP device profile that turns on the 802.1X supplicant on the AP's uplink (eth0), so APs
+    authenticate with their device certificate and the AP rule gives their port the trunk."""
+    return ensure(mist, "deviceprofiles", p["ap_profile"],
+                  {"name": p["ap_profile"], "type": "ap", "uplink_port_config": {"dot1x": True}},
+                  dry, "802.1X supplicant on the AP uplink")
+
+
+def step_assign_profile(mist, site, prof, dry):
+    """Give every AP at the site the profile; the snapshot keeps each AP's previous profile."""
+    aps = mist.req("GET", f"{mist.base}/sites/{site['id']}/devices?type=ap") if site.get("id") != DRY else []
+    todo = [a for a in aps if a.get("deviceprofile_id") != prof["id"]]
+    for a in aps:
+        if a not in todo:
+            log("unchanged", "AP device profile", a.get("name") or a["mac"], prof["name"])
+    if not todo:
+        return
+    if dry:
+        for a in todo:
+            log("would assign", "AP device profile", a.get("name") or a["mac"], prof["name"])
+        return
+    prev = STATE.data.setdefault("ap_profiles", {})
+    for a in todo:
+        prev.setdefault(a["mac"], a.get("deviceprofile_id"))
+    STATE.save()
+    mist.req("POST", f"{mist.org}/deviceprofiles/{prof['id']}/assign", {"macs": [a["mac"] for a in todo]})
+    for a in todo:
+        log("assigned", "AP device profile", a.get("name") or a["mac"], prof["name"])
 
 
 def step_assign(mist, site, gw, sw, dry):
@@ -696,15 +867,17 @@ def step_assign(mist, site, gw, sw, dry):
 
 # --------------------------------------------------------------------------- report
 STAGES = [  # (state kind, stage title, explanation) - also used to rebuild the report from the snapshot
-    ("networks", "Networks", "Five org networks. The SRX uses them as zones; Manage_Net is untagged on every trunk."),
-    ("services", "Applications", "Destinations the SRX policy refers to: the demo subnets, private ranges and DNS."),
+    ("networks", "Networks", "Six org networks. The SRX uses them as zones; Manage_Net is untagged on every trunk."),
+    ("services", "Applications", "Destinations the SRX policy refers to: demo subnets, private ranges, DNS, and the Mist cloud for APs."),
     ("gatewaytemplates", "SRX gateway template",
      "Standalone template: WAN, LAG to the core, a gateway + DHCP scope per network, zone policy."),
     ("networktemplates", "EX switch template",
-     "VLANs, port profiles (uplink, AP, NAC) and role rules for the EX4000 VC and EX4100 edges."),
+     "VLANs, port profiles (uplink, NAC) and role rules for the EX4000 VC and EX4100 edges."),
     ("nac", "Wired Access Assurance policy",
      "NAC labels returning VLANs, and wired-only rules - separate from the Entra builder's wireless rules."),
-    ("site", "Assign templates to the site", "The site's switches and SRX pick these up once they are assigned."),
+    ("deviceprofiles", "AP device profile",
+     "Turns on the 802.1X supplicant on each AP's uplink, so the AP rule can give it its trunk."),
+    ("site", "Assign to the site", "Both templates to the site, and the AP device profile to its APs."),
 ]
 
 
@@ -734,7 +907,7 @@ def created_detail(p, kind, name):
         if kind == "networks" and name == v["name"]:
             return f"{v['subnet']}, " + (f"VLAN {v['vlan']}" if v["vlan"] else "untagged")
     return {
-        p["app_lan"]: "the five demo subnets - Corp's route to the other networks",
+        p["app_lan"]: "the demo subnets - Corp's route to the other networks",
         p["app_private"]: "RFC 1918 - blocked for internet-only networks",
         p["app_dns"]: "DNS only - all that Quarantine may reach",
         p["gw_template"]: f"standalone; WAN {p['wan_port']}, ae{p['ae_idx']} {p['lan_ports']} to the core",
@@ -746,25 +919,50 @@ def created_detail(p, kind, name):
         p["rule_corp"]: f"wired certificate users -> {n['corp']['name']}",
         p["rule_iot"]: f"known IOT MACs -> {n['iot']['name']}",
         p["rule_quar"]: f"every other wired client -> {n['quarantine']['name']}",
+        p["tag_ap_cert"]: "certificate issued by the org's Mist device CA (OrgCA)",
+        p["tag_ap_port"]: f"Egress-VLAN-Name: {n[p['ap_native']]['name']} untagged, the SSID networks tagged",
+        p["rule_ap"]: "Mist AP certificate -> port becomes the AP trunk",
+        p["tag_ap_mac"]: "Mist AP MAC prefixes",
+        p["tag_ap_mgmt"]: f"returns VLAN {n['ap_mgmt']['vlan']} ({n['ap_mgmt']['name']})",
+        p["rule_ap_mab"]: f"Mist AP MAC before 802.1X -> {n['ap_mgmt']['name']}",
+        p["ap_profile"] if kind == "deviceprofiles" else None: "802.1X supplicant on the AP uplink",
+        p["app_mist"]: "the Mist cloud hosts an AP needs (TCP 443)",
+        p["app_ap_dns"]: "DNS to " + ", ".join(p["ap_dns"]) + " only",
+        p["app_ap_ntp"]: "NTP (UDP 123) to " + ", ".join(p["ap_ntp"] or ["-"]),
         p["marvis_tag"] if kind == "nactags" else None: f"user name {p['marvis_user']}",
         p["marvis_rule"] if kind == "nacrules" else None: f"Marvis Minis test user -> {p['marvis_action']}",
     }.get(name, "")
 
 
+def device_stats(mist, site_id):
+    """Switch + gateway stats for the site. type=all has been seen to return a passing 400,
+    so fall back to one call per type."""
+    try:
+        return mist.req("GET", f"{mist.base}/sites/{site_id}/stats/devices?type=all")
+    except BuildError:
+        return [d for t in ("switch", "gateway") for d in mist.req("GET", f"{mist.base}/sites/{site_id}/stats/devices?type={t}")]
+
+
 def report_stages(p, site_assigned, site_name):
-    """The build history, or (for builds made before history was kept) the snapshot's
-    created list grouped into the build's stages."""
-    if STATE.exists and STATE.data.get("history"):
-        return [{"title": h["title"], "explain": h["explain"], "events": [tuple(e) for e in h["events"]]}
-                for h in STATE.data["history"]]
+    """What this script owns now, grouped into the build's stages (objects later deleted or
+    renamed drop out). The detail comes from the build history where it has one."""
     created = (STATE.data or {}).get("created", [])
+    seen = {}
+    for h in (STATE.data or {}).get("history", []):
+        for e in h["events"]:
+            if e[0] == "created":
+                seen[(e[1], e[2])] = e[3]
     out = []
     for kind, title, explain in STAGES:
         kinds = ("nactags", "nacrules") if kind == "nac" else (kind,)
-        ev = [("created", KIND[c["kind"]], c["name"], created_detail(p, c["kind"], c["name"]))
+        ev = [("created", KIND[c["kind"]], c["name"],
+               created_detail(p, c["kind"], c["name"]) or seen.get((KIND[c["kind"]], c["name"]), ""))
               for c in created if c["kind"] in kinds]
         if kind == "site" and site_assigned:
             ev = [("assigned", "site templates", site_name, "SRX + EX templates")]
+            n_aps = len((STATE.data or {}).get("ap_profiles", {}))
+            if n_aps:
+                ev.append(("assigned", "AP device profile", p["ap_profile"], f"{n_aps} AP(s) at the site"))
         out.append({"title": title, "explain": explain, "events": ev})
     return out
 
@@ -781,11 +979,15 @@ def live_nac_rules(mist, p):
             return f"{label} {', '.join(vals[:3])}" + (f" (+{len(vals) - 3})" if len(vals) > 3 else "")
         if t.get("type") == "vlan":
             return f"VLAN {t.get('vlan')}"
+        if t.get("type") == "egress_vlan_names":
+            v = t.get("egress_vlan_names") or []
+            return ("trunk: " + ", ".join(x[1:] for x in v if x.startswith("2")) + " untagged; "
+                    + ", ".join(x[1:] for x in v if x.startswith("1")) + " tagged")
         if t.get("type") == "radius_group":
-            return f"role {t.get('radius_group')}"
+            return f"Filter-Id {t.get('radius_group')}"
         return t.get("name", tid)
 
-    ours = {p["rule_corp"], p["rule_iot"], p["rule_quar"], p["marvis_rule"]}
+    ours = {p["rule_corp"], p["rule_iot"], p["rule_quar"], p["marvis_rule"], p["rule_ap"], p["rule_ap_mab"]}
     rows = []
     for r in sorted(mist.list("nacrules"), key=lambda r: r.get("order", 0)):
         m = r.get("matching") or {}
@@ -816,8 +1018,7 @@ def write_report(mist, p, site, dry):
     assigned = bool(gw_obj and sw_obj and site.get("gatewaytemplate_id") == gw_obj["id"]
                     and site.get("networktemplate_id") == sw_obj["id"])
     devices = []
-    stats = {d["mac"]: d for d in mist.req("GET", f"{mist.base}/sites/{site['id']}/stats/devices?type=all")} \
-        if site.get("id") != DRY else {}
+    stats = {d["mac"]: d for d in device_stats(mist, site["id"])} if site.get("id") != DRY else {}
     for dv in (mist.req("GET", f"{mist.base}/sites/{site['id']}/devices?type=all") if site.get("id") != DRY else []):
         if dv["type"] not in ("gateway", "switch"):
             continue
@@ -841,6 +1042,7 @@ def write_report(mist, p, site, dry):
     ctx = {"org_name": org["name"], "org_id": mist.org_id, "cloud": mist.cloud,
            "site": {"name": site["name"], "address": site.get("address")}, "finished": datetime.now(),
            "plan": p, "gateway": gateway_body(p), "switch": switch_body(p), "devices": devices,
+           "ap_cloud_hosts": ap_cloud_hosts(mist, p),
            "nac_rules": nac_rules, "wireless": wireless, "assigned": assigned,
            "stages": report_stages(p, assigned, site["name"])}
     base = os.path.splitext(output_setting(CFG, "report", "Mist_AA_Wired_Report.docx"))[0]
@@ -855,7 +1057,7 @@ CFG = None
 def build(cfg, ini_path, mist, p, args):
     global RUN
     dry = args.dry_run
-    RUN = Run(7 if args.assign else 6, pause=args.pause)
+    RUN = Run(8 if args.assign else 7, pause=args.pause)
     RUN.stage("Connect", "Check the org and the Entra builder's ini, and save a snapshot before any change.")
     me = mist.req("GET", f"{mist.base}/self")
     org = mist.req("GET", mist.org)
@@ -876,25 +1078,28 @@ def build(cfg, ini_path, mist, p, args):
                               "networktemplate_id": site.get("networktemplate_id")}})
         log("set", "snapshot", os.path.basename(STATE.path), "used by --teardown")
 
-    RUN.stage("Networks", "Five org networks. The SRX uses them as zones; Manage_Net is untagged on every trunk.")
+    RUN.stage("Networks", "Six org networks. The SRX uses them as zones; Manage_Net is untagged on every trunk.")
     step_networks(mist, p, dry)
-    RUN.stage("Applications", "Destinations the SRX policy refers to: the demo subnets, private ranges and DNS.")
+    RUN.stage("Applications", "Destinations the SRX policy refers to: demo subnets, private ranges, DNS, and the Mist cloud for APs.")
     step_apps(mist, p, dry)
     RUN.stage("SRX gateway template",
               "Standalone template: WAN, LAG to the core, a gateway + DHCP scope per network, zone policy.")
     gw = step_gateway(mist, p, dry)
     RUN.stage("EX switch template",
-              "VLANs, port profiles (uplink, AP, NAC) and role rules for the EX4000 VC and EX4100 edges.")
+              "VLANs, port profiles (uplink, NAC) and role rules for the EX4000 VC and EX4100 edges.")
     sw = step_switch(mist, p, dry)
     RUN.stage("Wired Access Assurance policy",
               "NAC labels returning VLANs, and wired-only rules - separate from the Entra builder's wireless rules.")
     step_nac(mist, p, dry)
+    RUN.stage("AP device profile", "Turns on the 802.1X supplicant on each AP's uplink, so the AP rule can give it its trunk.")
+    prof = step_ap_profile(mist, p, dry)
     if args.assign:
-        RUN.stage("Assign templates to the site", "The site's switches and SRX pick these up once they are assigned.")
+        RUN.stage("Assign to the site", "Both templates to the site, and the AP device profile to its APs.")
         if not dry and site.get("gatewaytemplate_id") not in (None, gw["id"]) and \
                 site["gatewaytemplate_id"] != STATE.data["snapshot"]["site"].get("gatewaytemplate_id"):
             raise BuildError("the site's gateway template was changed by someone else since the snapshot")
         step_assign(mist, site, gw, sw, dry)
+        step_assign_profile(mist, site, prof, dry)
     RUN.end()
     save_history()
     report = write_report(mist, p, site, dry)
@@ -918,6 +1123,8 @@ def teardown(cfg, mist, args):
     for c in reversed(created):
         print(f"   - delete {KIND.get(c['kind'], c['kind'])}: {c['name']}")
     print(f"   - put back site '{snap['site']['name']}' gateway/switch template (only if still ours)")
+    if STATE.data.get("ap_profiles"):
+        print(f"   - put back the device profile of {len(STATE.data['ap_profiles'])} AP(s) (only if still ours)")
     print("   The Entra builder's SSIDs, NAC rules, portals and site details are left alone.")
     if not args.yes and input("\nType 'teardown' to continue: ").strip() != "teardown":
         print("Cancelled - nothing changed.")
@@ -935,8 +1142,21 @@ def teardown(cfg, mist, args):
             log("unchanged", "site templates", site["name"], "not ours")
     else:
         log("note", "site", snap["site"]["name"], "gone - nothing to restore")
+    prof_ids = {c["id"] for c in created if c["kind"] == "deviceprofiles"}
+    prev = (STATE.data or {}).get("ap_profiles", {})
+    if prev and site:
+        now = {a["mac"]: a for a in mist.req("GET", f"{mist.base}/sites/{site['id']}/devices?type=ap")}
+        for mac, old in prev.items():
+            a = now.get(mac)
+            if not a or a.get("deviceprofile_id") not in prof_ids:
+                continue  # gone, or moved to another profile since: leave it
+            mist.req("POST", f"{mist.org}/deviceprofiles/{a['deviceprofile_id']}/unassign", {"macs": [mac]})
+            if old:
+                mist.req("POST", f"{mist.org}/deviceprofiles/{old}/assign", {"macs": [mac]})
+            log("restored", "AP device profile", a.get("name") or mac, "previous profile" if old else "none")
     RUN.stage("Delete what was built", "Rules before labels, templates before the networks and apps they use.")
-    rank = {"nacrules": 0, "nactags": 1, "networktemplates": 2, "gatewaytemplates": 3, "services": 4, "networks": 5}
+    rank = {"deviceprofiles": 0, "nacrules": 1, "nactags": 2, "networktemplates": 3, "gatewaytemplates": 4,
+            "services": 5, "networks": 6}
     for c in sorted(reversed(created), key=lambda c: rank.get(c["kind"], 9)):
         mist.delete(c["kind"], c["id"])
         log("deleted", KIND.get(c["kind"], c["kind"]), c["name"])
@@ -998,14 +1218,16 @@ def choose_scope(args, p):
         + (f"{len(p['iot_macs'])} IOT MAC(s) -> {n['iot']['name']}, " if p["iot_macs"] else "")
         + f"others -> {n['quarantine']['name']} (group '{p['rule_group']}')"
         + (f"; Marvis Minis -> {p['marvis_action']} (group '{p['marvis_group']}')" if p["marvis_user"] else ""),
-    ]:
+    ] + ([f"Mist APs: MAB -> {n['ap_mgmt']['name']}, device certificate -> AP trunk "
+          f"({n[p['ap_native']]['name']} untagged); AP profile '{p['ap_profile']}' (802.1X supplicant)"]
+         if p["ap_trunk"] else []):
         print(f"   • {line}")
     if args.assign_site or args.templates_only:
         print(f"\n   {'Assigning to the site' if args.assign_site else 'Templates only'} (from the command line)\n")
         return args.assign_site
     if not sys.stdin.isatty():
         raise BuildError("no terminal to ask on - pass --assign-site or --templates-only")
-    print("\n   1  Templates, and assign them to the demo site")
+    print("\n   1  Templates, and assign them (and the AP profile) to the demo site")
     print("   2  Templates only  (leave the site as it is)")
     while True:
         a = input("\nWhat should I build? [1/2, Enter = 1, q = quit]: ").strip().lower()

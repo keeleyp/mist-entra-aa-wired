@@ -145,7 +145,7 @@ def _topology_png(ctx):
         d.text((cx, cy + 90), f"APs: {p['edge_ap']}", fill=grey, font=f_l, anchor="mm")
         d.text((cx, cy + 120), f"802.1X/MAB: {p['edge_nac']}", fill=grey, font=f_l, anchor="mm")
     d.text((800, 1000), f"Every trunk: {p['nets']['manage']['name']} untagged + VLANs "
-           + ", ".join(str(p['nets'][k]['vlan']) for k in ('corp', 'byod', 'iot', 'quarantine')) + " tagged",
+           + ", ".join(str(p['nets'][k]['vlan']) for k in ('corp', 'byod', 'iot', 'quarantine', 'ap_mgmt')) + " tagged",
            fill=accent, font=f_s, anchor="mm")
     buf = io.BytesIO()
     img.save(buf, "PNG")
@@ -160,6 +160,7 @@ POLICY_MEANING = {
     "Block-Private": "Private ranges beyond the WAN (e.g. the lab network) are blocked",
     "Internet-Only": "Internet access for management, BYoD and IOT",
     "Quarantine-DNS": "Quarantine may only make DNS lookups",
+    "AP_Mgmt-Mist": "Mist APs may reach the Mist cloud, their DNS servers and NTP only",
 }
 
 
@@ -170,7 +171,7 @@ def write_report(path, ctx):
     stages[{title, explain, events[(status, kind, name, extra)]}], assigned (bool)"""
     p, gw, sw = ctx["plan"], ctx["gateway"], ctx["switch"]
     n = p["nets"]
-    keys = ("manage", "corp", "byod", "iot", "quarantine")
+    keys = ("manage", "corp", "byod", "iot", "quarantine", "ap_mgmt")
     doc = Document()
     _setup(doc)
 
@@ -179,10 +180,10 @@ def write_report(path, ctx):
     r.italic = True
     doc.add_paragraph(
         "This document records what the build script configured in Juniper Mist for the wired half "
-        "of the Access Assurance demo: five networks, a standalone SRX WAN Edge template that routes "
+        "of the Access Assurance demo: six networks, a standalone SRX WAN Edge template that routes "
         "and firewalls them, an EX switch template for the EX4000 Virtual Chassis core and the "
         "EX4100 edge switches, and wired Access Assurance rules that place each wired client in the "
-        "right VLAN. It sits alongside the Microsoft Entra ID / Access Assurance demo on the same "
+        "right VLAN, including Mist APs, which get their trunk from their device certificate. It sits alongside the Microsoft Entra ID / Access Assurance demo on the same "
         "organisation. Secrets are never written to this report.")
 
     doc.add_heading("Environment", level=1)
@@ -211,12 +212,17 @@ def write_report(path, ctx):
     _table(doc, ["Network", "Subnet", "VLAN", "SRX gateway", "DHCP pool", "Purpose"], [
         (n[k]["name"], n[k]["subnet"], n[k]["vlan"] or "untagged (1)", n[k]["gw"],
          f".{n[k]['start'].split('.')[-1]} – .{n[k]['end'].split('.')[-1]}", purpose)
-        for k, purpose in zip(keys, ("Switch + AP management", "Corporate users (certificate)",
+        for k, purpose in zip(keys, ("Switch management", "Corporate users (certificate)",
                                      "Personal devices (PSK)", "Headless devices (MAB)",
-                                     "Unknown / failed clients"))
+                                     "Unknown / failed clients",
+                                     "Mist APs: Mist cloud, DNS and NTP only"))
     ], [26, 30, 20, 24, 22, 52])
     doc.add_paragraph(f"DNS handed out and used by the SRX: {', '.join(p['dns'])}. "
-                      f"Lease time {p['lease'] // 3600} hours.")
+                      f"Lease time {p['lease'] // 3600} hours. {n['ap_mgmt']['name']} hands out "
+                      f"{', '.join(p['ap_dns'])} with a {p['ap_lease']}-second lease. "
+                      + (f"It is also the APs' management network: 802.1X keeps it untagged on the AP trunk, "
+                         f"so an AP keeps its address." if p["ap_native"] == "ap_mgmt" else
+                         f"After 802.1X the AP moves to {n['manage']['name']} when that lease runs out."))
 
     doc.add_heading(f"WAN Edge template: {p['gw_template']}", level=1)
     doc.add_heading("Ports", level=2)
@@ -244,6 +250,9 @@ def write_report(path, ctx):
         (p["app_lan"], ", ".join(n[k]["subnet"] for k in keys)),
         (p["app_private"], "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"),
         (p["app_dns"], "UDP + TCP 53 to any address"),
+        (p["app_mist"], "TCP 443 to " + ", ".join(ctx.get("ap_cloud_hosts") or [])),
+        (p["app_ap_dns"], "UDP + TCP 53 to " + ", ".join(p["ap_dns"])),
+        (p["app_ap_ntp"], "UDP 123 to " + ", ".join(p["ap_ntp"] or ["-"])),
     ], [50, 124])
 
     doc.add_heading(f"Switch template: {p['sw_template']}", level=1)
@@ -257,10 +266,12 @@ def write_report(path, ctx):
         ("wired-uplink", "Trunk", f"{n['manage']['name']} untagged; {', '.join(prof['wired-uplink']['networks'])} tagged",
          "LACP LAGs between SRX, core and edges"),
         ("wired-ap", "Trunk", f"{n['manage']['name']} untagged; {', '.join(prof['wired-ap']['networks'])} tagged",
-         "APs: management untagged, SSID VLANs tagged; PoE on"),
+         "Fixed AP trunk, used only on ports listed in [switch] *_ap_ports; NAC ports give APs their trunk instead"),
         ("wired-nac", "Access", f"{nac['port_network']} by default; dynamic {', '.join(nac['dynamic_vlan_networks'])}",
          f"802.1X with MAB fallback on Mist Access Assurance; reject / RADIUS down -> "
-         f"{nac['server_reject_network']}; re-auth {nac['reauth_interval']} s"),
+         f"{nac['server_reject_network']}; re-auth {nac['reauth_interval']} s"
+         + ("" if nac.get("allow_multiple_supplicants") else
+            "; single supplicant, so a Mist AP can be given its trunk by RADIUS")),
     ], [26, 18, 60, 70])
     doc.add_heading("Ports by switch role", level=2)
     rows = []
@@ -294,7 +305,7 @@ def write_report(path, ctx):
         _table(doc, ["SSID / portal", "VLAN", "Network", "Check"], ctx["wireless"], [60, 18, 40, 56])
 
     doc.add_heading("What was built, step by step", level=1)
-    for i, st in enumerate(ctx["stages"], 1):
+    for i, st in enumerate(ctx["stages"], 2):  # step 1 is Connect, as on screen
         doc.add_heading(f"Step {i}. {st['title']}", level=2)
         doc.add_paragraph(st["explain"])
         rows = [(s.capitalize(), f"{k}: {nm}", ex) for s, k, nm, ex in st["events"]]

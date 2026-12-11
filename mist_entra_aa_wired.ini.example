@@ -34,15 +34,27 @@ corp = Corp, 192.168.10.0/24, 10
 byod = BYoD, 192.168.20.0/24, 20
 iot = IOT, 192.168.30.0/24, 30
 quarantine = Quarantine, 192.168.40.0/24, 40
+; New Mist APs land here (MAB) until 802.1X: only the Mist cloud and DNS are allowed.
+ap_mgmt = AP_Mgmt, 192.168.50.0/24, 50
 ; DHCP pool as host numbers inside each /24 (default 10-200).
 dhcp_start = 10
 dhcp_end = 200
 lease_time = 86400
 ; DNS handed out by DHCP and used by the SRX (default 8.8.8.8, 1.1.1.1).
 dns_servers = 8.8.8.8, 1.1.1.1
+; DHCP lease on AP_Mgmt, in seconds (3600 is the shortest the Mist UI allows). Only matters
+; with [nac] ap_native = manage: the AP then stays offline until this lease runs out.
+ap_mgmt_lease = 3600
 
 ; ------------------------------------------------- 3-4. SRX gateway template
 [gateway]
+; What AP_Mgmt may reach. Blank ap_cloud_hosts = the AP hosts Mist lists for this cloud
+; (ep-terminator.mistsys.net, ep-terminator.<region>.mist.com, portal.<region>.mist.com,
+; redirect.mist.com), all TCP 443. DNS only to ap_dns_servers. NTP (UDP 123) to
+; ap_ntp_servers: "any", IPs/CIDRs or hostnames; blank = no NTP.
+ap_cloud_hosts =
+ap_dns_servers = 8.8.8.8, 8.8.4.4
+ap_ntp_servers = any
 ; Standalone (not a hub or spoke) gateway template. No spaces: the Mist UI refuses them.
 template = Wired-SRX-Standalone
 wan_port = ge-0/0/0
@@ -68,13 +80,15 @@ core_uplink = ge-0/0/11,ge-1/0/11
 core_uplink_ae = 10
 ; Downlinks to the two EX4100s, each a LAG across both VC members: ports|ae_idx; ...
 core_downlinks = xe-0/1/2,xe-1/1/2|1; xe-0/1/3,xe-1/1/3|2
-core_ap_ports = mge-0/0/0-3,mge-1/0/0-3
-core_nac_ports = ge-0/0/4-10,ge-1/0/4-10
+; Every non-uplink port runs 802.1X + MAB: a Mist AP gets its trunk from the AP rule. List
+; ports in core_ap_ports / edge_ap_ports only if you want fixed AP trunks (no 802.1X) as well.
+core_ap_ports =
+core_nac_ports = mge-0/0/0-3,mge-1/0/0-3,ge-0/0/4-10,ge-1/0/4-10
 ; EX4100-F-12P edge switches (standalone)
 edge_uplink = xe-0/1/0-1
 edge_uplink_ae = 1
-edge_ap_ports = ge-0/0/0-3
-edge_nac_ports = ge-0/0/4-11
+edge_ap_ports =
+edge_nac_ports = ge-0/0/0-11
 ; 802.1X re-auth interval in seconds on NAC ports.
 reauth_interval = 3600
 
@@ -88,6 +102,18 @@ iot_macs =
 first_order = 10
 ; Auth policy group the wired rules sit in (the Entra builder uses "Wireless Policies").
 group = Wired Policies
+; Mist APs plugged into a NAC port: their device certificate matches a rule that returns the
+; AP trunk as RADIUS Egress-VLAN-Name (ap_native untagged, the rest tagged). Junos needs
+; single-supplicant ports for that, so NAC ports then authenticate one device each.
+; false = multi-supplicant NAC ports; APs land on Corp like any EAP-TLS client.
+ap_trunk = true
+; Untagged VLAN on the AP trunk: ap_mgmt (default) keeps the VLAN 50 address MAB gave
+; the AP, so it stays online; APs only need the Mist cloud, DNS and NTP. manage = Manage_Net,
+; but the AP keeps its VLAN 50 lease and is offline until it expires (up to an hour).
+ap_native = ap_mgmt
+; MAC prefixes (with *) that MAB puts on Manage_Net untagged before the AP starts 802.1X,
+; so its first DHCP lease can reach the Mist cloud. Blank = no MAB rule for APs.
+ap_mac_prefixes = 003e73*, 5c5b35*, d420b0*, ac2316*
 ; Marvis Minis test the RADIUS service as this user (device-auth). Without a rule the tests hit
 ; the implicit deny and show as failed. Blank = no Marvis rule.
 marvis_user = minis-radius-user
@@ -96,6 +122,13 @@ marvis_tag = Marvis User
 marvis_rule = Marvis User
 marvis_group = Marvis Catch
 marvis_action = block
+
+
+; ------------------------------------------------------------ 7. AP device profile
+[ap]
+; AP device profile that turns on the 802.1X supplicant on the AP uplink (eth0). With
+; --assign-site every AP at the site gets it; teardown puts back each AP's previous profile.
+device_profile = AP-802.1x-Profile
 
 ; ------------------------------------------------------------------ output
 [output]
